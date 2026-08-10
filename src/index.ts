@@ -881,7 +881,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     description: 'List GenTeam tasks, optionally filtered by channel target, status, or assignee.',
     parameters: Type.Object({
       target: Type.Optional(Type.String({ description: 'Channel target to scope tasks to.' })),
-      status: Type.Optional(Type.String({ description: 'todo | in_progress | in_review | done | closed.' })),
+      status: Type.Optional(Type.String({ description: 'todo | in_progress | in_review | done.' })),
       assignee: Type.Optional(Type.String({ description: 'Assignee handle filter.' })),
     }),
     buildBody: (p) => ({
@@ -900,12 +900,32 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       task_id: Type.Optional(Type.String({ description: 'Global task id.' })),
       message_id: Type.Optional(Type.String({ description: 'comet_message_id of a top-level message to convert to a task and claim.' })),
       target: Type.Optional(Type.String({ description: 'Channel target (required with task_number or message_id).' })),
+      title: Type.Optional(Type.String({ description: 'Display title for the task when this claim converts a message into a new task; ignored for existing tasks.' })),
     }),
     buildBody: (p) => ({
       ...(p.task_number != null ? { task_number: p.task_number } : {}),
       ...(p.task_id ? { task_id: p.task_id } : {}),
       ...(p.message_id ? { message_id: p.message_id } : {}),
       ...(p.target ? { target: p.target } : {}),
+      ...(p.title ? { title: p.title } : {}),
+    }),
+  },
+  {
+    name: 'de_task_rename',
+    verb: 'task-rename',
+    description:
+      'Rename a GenTeam task (display title only — the source message, task number, and task thread never change). Allowed when you created, own, or are assigned the task.',
+    parameters: Type.Object({
+      task_number: Type.Optional(Type.Integer({ minimum: 1 })),
+      task_id: Type.Optional(Type.String()),
+      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number).' })),
+      title: Type.String({ description: 'The new display title.' }),
+    }),
+    buildBody: (p) => ({
+      ...(p.task_number != null ? { task_number: p.task_number } : {}),
+      ...(p.task_id ? { task_id: p.task_id } : {}),
+      ...(p.target ? { target: p.target } : {}),
+      title: p.title,
     }),
   },
   {
@@ -926,7 +946,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
   {
     name: 'de_task_update',
     verb: 'task-update',
-    description: 'Update a GenTeam task: change status, assignee, or record a reason. Status is one of todo | in_progress | in_review | done | closed.',
+    description: 'Update a GenTeam task: change status, assignee, or record a reason. Status is one of todo | in_progress | in_review | done.',
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
@@ -1156,6 +1176,48 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       message_id: Type.String({ description: 'comet_message_id of the saved message to remove.' }),
     }),
     buildBody: (p) => ({ message_id: p.message_id }),
+  },
+  {
+    name: 'de_schedule_create',
+    verb: 'schedule-create',
+    description:
+      'Schedule a task that wakes you later in THIS conversation, with no new user message — use it whenever someone asks for something later or recurring ("remind me tomorrow at 9", "post a digest every Monday"). Pass exactly ONE of once_at / daily_at / weekly_at; only these cadences exist (nothing more frequent than daily). `content` is the instruction the fired turn receives, and it is ALL that turn will see of this conversation — make it self-contained. Always pass the user\'s IANA `timezone`. Only works in a turn your creator initiated (their message triggered this turn).',
+    parameters: Type.Object({
+      title: Type.String({ description: 'Short label shown in the Scheduled panel, e.g. "Morning digest".' }),
+      content: Type.String({ description: 'The self-contained instruction the fired turn receives.' }),
+      once_at: Type.Optional(Type.String({ description: 'One-time local wall-clock time as "YYYY-MM-DDTHH:MM" — must be in the future.' })),
+      daily_at: Type.Optional(Type.String({ description: 'Daily time, "09:00".' })),
+      weekly_at: Type.Optional(Type.String({ description: 'Weekly day + time, "mon 09:00".' })),
+      timezone: Type.Optional(Type.String({ description: "The user's IANA timezone, e.g. \"Asia/Tokyo\"." })),
+    }),
+    buildBody: (p) => ({
+      title: p.title,
+      content: p.content,
+      ...(p.once_at ? { once_at: p.once_at } : {}),
+      ...(p.daily_at ? { daily_at: p.daily_at } : {}),
+      ...(p.weekly_at ? { weekly_at: p.weekly_at } : {}),
+      ...(p.timezone ? { timezone: p.timezone } : {}),
+    }),
+  },
+  {
+    name: 'de_schedule_list',
+    verb: 'schedule-list',
+    description:
+      'List your active scheduled tasks with their ids and next run times. Only works in a turn your creator initiated (their message triggered this turn). In your creator\'s DM this is your whole agenda; anywhere else it is scoped to the current conversation.',
+    parameters: Type.Object({
+      limit: Type.Optional(Type.Integer({ minimum: 1, description: 'Max schedules to return (backend default/cap applies).' })),
+    }),
+    buildBody: (p) => ({ ...(p.limit != null ? { limit: p.limit } : {}) }),
+  },
+  {
+    name: 'de_schedule_cancel',
+    verb: 'schedule-cancel',
+    description:
+      'Cancel one scheduled task by its `schedule_id` (from de_schedule_list). Idempotent. Only works in a turn your creator initiated — except that a turn a schedule woke may cancel that same schedule when its task is obsolete.',
+    parameters: Type.Object({
+      schedule_id: Type.String({ description: 'Id of the schedule to cancel.' }),
+    }),
+    buildBody: (p) => ({ schedule_id: p.schedule_id }),
   },
 ]
 

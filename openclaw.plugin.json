@@ -22,6 +22,7 @@
       "de_task_claim",
       "de_task_unclaim",
       "de_task_update",
+      "de_task_rename",
       "de_task_read",
       "de_reaction_add",
       "de_reaction_remove",
@@ -35,6 +36,9 @@
       "de_saved_list",
       "de_saved_add",
       "de_saved_remove",
+      "de_schedule_create",
+      "de_schedule_list",
+      "de_schedule_cancel",
       "de_message_send_attachment"
     ]
   },

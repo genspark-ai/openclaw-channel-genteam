@@ -152,7 +152,10 @@ test('register wires both a channel and the de tool surface', () => {
   plugin.register(api)
   assert.equal(channelRegistered, true)
   assert.equal(typeof toolFactory, 'function', 'registerTool must receive the factory')
-  assert.equal(DE_TOOL_NAMES.length, 28)
+  // Every def plus the two dedicated byte-path tools. Counting from the defs
+  // rather than a literal keeps this honest when a verb is added: the
+  // manifest-parity pin lives in dist-load.test.ts.
+  assert.equal(DE_TOOL_NAMES.length, DE_TOOL_DEFS.length + 2)
 })
 
 // ---------------------------------------------------------------------------
@@ -220,6 +223,52 @@ test('a read tool POSTs verb + bearer to the right agent_tools endpoint', async 
     assert.equal(calls[0].body.target, '#all')
     assert.equal(calls[0].body.limit, 5)
     assert.equal(res.isError, undefined)
+  } finally {
+    restore()
+  }
+})
+
+test('de_schedule_create sends only the cadence the model picked', async () => {
+  // The backend rejects a body carrying two cadences, so an absent optional
+  // must be OMITTED, not sent as undefined/null.
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const { calls, restore } = installFakeFetch(() => ({ json: { ok: true } }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const create = tools.find((t: any) => t.name === 'de_schedule_create')
+    await create.execute(
+      'call-1',
+      { title: 'Digest', content: 'Summarise #general.', daily_at: '09:00', timezone: 'Asia/Tokyo' },
+      undefined,
+    )
+    assert.equal(calls[0].url, 'https://example.test/api/digital-employee/agent_tools/schedule-create')
+    assert.equal(calls[0].body.verb, 'schedule-create')
+    assert.equal(calls[0].body.title, 'Digest')
+    assert.equal(calls[0].body.content, 'Summarise #general.')
+    assert.equal(calls[0].body.daily_at, '09:00')
+    assert.equal(calls[0].body.timezone, 'Asia/Tokyo')
+    assert.equal('once_at' in calls[0].body, false)
+    assert.equal('weekly_at' in calls[0].body, false)
+  } finally {
+    restore()
+  }
+})
+
+test('de_schedule_list / de_schedule_cancel POST their verbs with the narrow body', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const { calls, restore } = installFakeFetch(() => ({ json: { ok: true, schedules: [] } }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    await tools.find((t: any) => t.name === 'de_schedule_list').execute('c1', {}, undefined)
+    await tools
+      .find((t: any) => t.name === 'de_schedule_cancel')
+      .execute('c2', { schedule_id: 'rem_1' }, undefined)
+    assert.equal(calls[0].body.verb, 'schedule-list')
+    assert.equal('limit' in calls[0].body, false, 'an unset limit must not be sent')
+    assert.equal(calls[1].url, 'https://example.test/api/digital-employee/agent_tools/schedule-cancel')
+    assert.equal(calls[1].body.schedule_id, 'rem_1')
   } finally {
     restore()
   }

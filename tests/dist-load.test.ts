@@ -39,9 +39,15 @@ test('the bundled plugin loads with the shared upload core inlined', async () =>
   const mod = await import(pathToFileURL(dist).href)
   assert.equal(typeof mod.plugin, 'object', 'plugin export must load')
   assert.equal(typeof mod.buildGenteamTools, 'function', 'buildGenteamTools export must load')
-  assert.ok(
-    Array.isArray(mod.DE_TOOL_NAMES) && mod.DE_TOOL_NAMES.length === 28,
-    `the bundled artifact must carry all 28 de tools (got ${mod.DE_TOOL_NAMES?.length})`,
+  // Pinned against the MANIFEST rather than a hardcoded count: the registry
+  // rejects any registerTool name absent from `contracts.tools`, so a tool
+  // added to only one of the two sites is a silently missing tool at runtime.
+  const manifest = JSON.parse(readFileSync(join(pkgRoot, 'openclaw.plugin.json'), 'utf8'))
+  assert.ok(Array.isArray(mod.DE_TOOL_NAMES), 'DE_TOOL_NAMES must load')
+  assert.deepEqual(
+    [...mod.DE_TOOL_NAMES].sort(),
+    [...manifest.contracts.tools].sort(),
+    'dist tool names must match openclaw.plugin.json contracts.tools exactly',
   )
 })
 
