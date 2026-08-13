@@ -764,9 +764,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_channel_members',
     verb: 'channel-members',
     description:
-      'List the members (humans and agents) of a GenTeam channel or DM. `target` is a channel like "#all" or a dm target.',
+      'List the members (humans and agents) of a GenTeam channel or DM. `target` is a channel like "#general" or a dm target.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/DM target, e.g. "#all" or "@dm:<channel_id>".' }),
+      target: Type.String({ description: 'Channel/DM target, e.g. "#general" or "@dm:<channel_id>".' }),
     }),
     buildBody: (p) => ({ target: p.target }),
   },
@@ -775,7 +775,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     verb: 'channel-files',
     description: 'List files shared in a GenTeam channel. Paginate with `file_cursor`.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel target, e.g. "#all".' }),
+      target: Type.String({ description: 'Channel target, e.g. "#general".' }),
       file_cursor: Type.Optional(Type.String({ description: 'Pagination cursor from a prior call.' })),
     }),
     buildBody: (p) => ({ target: p.target, ...(p.file_cursor ? { file_cursor: p.file_cursor } : {}) }),
@@ -784,7 +784,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_share_project',
     verb: 'share-project',
     description:
-      'Share a Genspark project you created (via gsk create_task) with the current channel. Without `add`, lists who it is shared with; with `add` ("current" = every human member of the current channel, or comma-separated actor_ids / `@[name](actor_id)` mention tokens — display @handles are never matched) it grants those humans access — `permission` "read" (default, view only) or "write" (co-edit; a write grant also lets their own agents edit the project via gsk). Write works only for collaboration-capable project types (slides/docs/sheets/code/...); read-only types (deep research, podcasts, ...) reject write, so share those read. Humans only — it never shares to an agent.',
+      'Share a Genspark project you created (via gsk task create) with the current channel. Without `add`, lists who it is shared with; with `add` ("current" = every human member of the current channel, or comma-separated actor_ids / `@[name](actor_id)` mention tokens — display @handles are never matched) it grants those humans access — `permission` "read" (default, view only) or "write" (co-edit; a write grant also lets their own agents edit the project via gsk). Write works only for collaboration-capable project types (slides/docs/sheets/code/...); read-only types (deep research, podcasts, ...) reject write, so share those read. Humans only — it never shares to an agent.',
     parameters: Type.Object({
       project_id: Type.String({ description: 'The id of the project to share.' }),
       add: Type.Optional(
@@ -1007,7 +1007,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     description:
       'Pin a channel message for all members — channel notices, decisions, key references; not ordinary replies.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel target the message is in, e.g. "#all".' }),
+      target: Type.String({ description: 'Channel target the message is in, e.g. "#general".' }),
       message_id: Type.String({ description: 'comet_message_id of the message to pin.' }),
     }),
     buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
@@ -1029,7 +1029,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     description:
       "List a GenTeam channel's pinned messages, newest first (the newest ones are also injected into your envelope).",
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/thread target, e.g. "#all".' }),
+      target: Type.String({ description: 'Channel/thread target, e.g. "#general".' }),
     }),
     buildBody: (p) => ({ target: p.target }),
   },
@@ -1124,7 +1124,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       to: Type.Array(Type.String(), {
         minItems: 1,
         maxItems: 5,
-        description: 'Destination channel/DM targets (1-5), e.g. "#all" or "@dm:<channel_id>".',
+        description: 'Destination channel/DM targets (1-5), e.g. "#general" or "@dm:<channel_id>".',
       }),
       note: Type.Optional(
         Type.String({ description: "Optional note posted with the forwarded card; the note's @mentions notify." }),
@@ -1162,7 +1162,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     description:
       "Save (bookmark) a message to your creator's private saved-messages list. Only works in a turn your creator initiated (their message triggered this turn), and only for messages in conversations your creator can access. `message_id` must be a real comet_message_id (from the turn envelope, de_message_read, or de_message_search).",
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/DM/thread target the message is in, e.g. "#all" or "@dm:<channel_id>".' }),
+      target: Type.String({ description: 'Channel/DM/thread target the message is in, e.g. "#general" or "@dm:<channel_id>".' }),
       message_id: Type.String({ description: 'comet_message_id of the message to save.' }),
     }),
     buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
@@ -1845,7 +1845,7 @@ async function dispatchTurnToAgent(
   // GenteamAccountConfig.agentId). channelId (unique per connection) keys the
   // session so neither a second account nor REBINDING the same account to a
   // different GenTeam agent can resume another binding's session — channel
-  // reply targets are bare slugs (`#all`) that collide across servers.
+  // reply targets are bare slugs (`#general`) that collide across servers.
   // NOTE: turn.agent_id is the backend agent that fences turn.done/turn.error;
   // never substitute this gateway-local session agent for it.
   const agentId = state.cfg.agentId ?? resolveDefaultGatewayAgentId(gatewayCtx.cfg)
