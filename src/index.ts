@@ -756,7 +756,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_server_info',
     verb: 'server-info',
     description:
-      'Get the current GenTeam server context: server name, the channels/DMs this agent can see, and members. Use this to discover where you can post and who is present.',
+      'Get the current GenTeam server context: server name, the group chats/DMs this agent can see, and members. Use this to discover where you can post and who is present.',
     parameters: Type.Object({}),
     buildBody: () => ({}),
   },
@@ -764,18 +764,18 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_channel_members',
     verb: 'channel-members',
     description:
-      'List the members (humans and agents) of a GenTeam channel or DM. `target` is a channel like "#general" or a dm target.',
+      "List a GenTeam conversation's humans and agents; threads return the parent group chat's roster.",
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/DM target, e.g. "#general" or "@dm:<channel_id>".' }),
+      target: Type.String({ description: 'Group chat, DM, or thread target, e.g. "#general" or "@dm:<channel_id>".' }),
     }),
     buildBody: (p) => ({ target: p.target }),
   },
   {
     name: 'de_channel_files',
     verb: 'channel-files',
-    description: 'List files shared in a GenTeam channel. Paginate with `file_cursor`.',
+    description: 'List files shared in a GenTeam conversation. Paginate with `file_cursor`.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel target, e.g. "#general".' }),
+      target: Type.String({ description: 'Group chat/DM/thread target, e.g. "#general" or "@dm:<channel_id>".' }),
       file_cursor: Type.Optional(Type.String({ description: 'Pagination cursor from a prior call.' })),
     }),
     buildBody: (p) => ({ target: p.target, ...(p.file_cursor ? { file_cursor: p.file_cursor } : {}) }),
@@ -784,13 +784,19 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_share_project',
     verb: 'share-project',
     description:
-      'Share a Genspark project you created (via gsk task create) with the current channel. Without `add`, lists who it is shared with; with `add` ("current" = every human member of the current channel, or comma-separated actor_ids / `@[name](actor_id)` mention tokens — display @handles are never matched) it grants those humans access — `permission` "read" (default, view only) or "write" (co-edit; a write grant also lets their own agents edit the project via gsk). Write works only for collaboration-capable project types (slides/docs/sheets/code/...); read-only types (deep research, podcasts, ...) reject write, so share those read. Humans only — it never shares to an agent.',
+      'Share a Genspark project you created (via gsk task create). Without `add`/`remove`, lists who it is shared with; with `add` it grants the named humans access — `permission` "read" (default, view only) or "write" (co-edit; a write grant also lets their own agents edit the project via gsk). Write works only for collaboration-capable project types (slides/docs/sheets/code/...); read-only types (deep research, podcasts, ...) reject write, so share those read. Humans only — it never shares to an agent.',
     parameters: Type.Object({
       project_id: Type.String({ description: 'The id of the project to share.' }),
       add: Type.Optional(
         Type.String({
           description:
-            '"current" to share with all human members of the current channel, or comma-separated actor_ids / `@[name](actor_id)` mention tokens (copy from de_channel_members; display @handles are never matched). Omit to just list current shares.',
+            '"current" to share with all human members of the current conversation, or comma-separated actor_ids / `@[name](actor_id)` mention tokens (copy from de_channel_members; display @handles are never matched).',
+        }),
+      ),
+      remove: Type.Optional(
+        Type.String({
+          description:
+            '"current" to revoke this conversation channel\'s access, or "all" to revoke every channel\'s access. Channel audiences only — individual people are managed from the project\'s share dialog. Mutually exclusive with add.',
         }),
       ),
       permission: Type.Optional(
@@ -801,7 +807,11 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     }),
     buildBody: (p) => ({
       project_id: p.project_id,
-      ...(p.add ? { op: 'set', add: p.add } : { op: 'get' }),
+      ...(p.add
+        ? { op: 'set', add: p.add }
+        : p.remove
+          ? { op: 'remove', remove: p.remove }
+          : { op: 'get' }),
       ...(p.add && p.permission ? { permission: p.permission } : {}),
     }),
   },
@@ -809,9 +819,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_message_read',
     verb: 'message-read',
     description:
-      'Read message history for a channel/DM/thread target. The inbound turn ships no history by design — call this to see prior messages before replying. Use `before_message` / `around_message` (a comet_message_id, e.g. from a `de_message_search` hit) to load the page older than, or the window around, a specific message.',
+      'Read message history for a group chat/DM/thread target. The inbound turn ships no history by design — call this to see prior messages before replying. Use `before_message` / `around_message` (a comet_message_id, e.g. from a `de_message_search` hit) to load the page older than, or the window around, a specific message.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/DM/thread target to read.' }),
+      target: Type.String({ description: 'Group chat/DM/thread target to read.' }),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: 'Max messages (default backend cap).' })),
       before_message: Type.Optional(Type.String({ description: 'comet_message_id: load the page of messages older than this one.' })),
       around_message: Type.Optional(Type.String({ description: 'comet_message_id: load the window around this message, including the anchor message itself (use it to fetch the full text behind a truncated preview). Mutually exclusive with before_message.' })),
@@ -829,10 +839,10 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_message_search',
     verb: 'message-search',
     description:
-      'Full-text search of visible message history by keyword — use it to recover something discussed earlier that is no longer in context. Without `target` it searches every channel you are a member of; with `target` just that one. Returns relevance-ranked hits (a small default; pass `limit` up to 30 for more), each carrying a `target` + `comet_message_id`; chain `de_message_read` with `around_message`=<comet_message_id> to load the surrounding context.',
+      'Full-text search of visible message history by keyword — use it to recover something discussed earlier that is no longer in context. Returns relevance-ranked hits (a small default; pass `limit` up to 30 for more), each carrying a `target` + `comet_message_id`; chain `de_message_read` with `around_message`=<comet_message_id> to load the surrounding context.',
     parameters: Type.Object({
       query: Type.String({ description: 'Free-text keyword(s) to search for.' }),
-      target: Type.Optional(Type.String({ description: 'Restrict to one channel/DM/thread target; omit to search all your channels.' })),
+      target: Type.Optional(Type.String({ description: 'Restrict to one group chat/DM/thread target; omit for all readable conversations.' })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, description: 'Max hits (default 8, capped at 30).' })),
     }),
     buildBody: (p) => ({
@@ -844,9 +854,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
   {
     name: 'de_thread_read',
     verb: 'thread-read',
-    description: 'Read messages in a GenTeam thread. `thread` is the thread channel id (starts with `ch_`) from your envelope target or tool output.',
+    description: 'Read messages in a GenTeam thread. `thread` is the thread id (starts with `ch_`) from your envelope target or tool output.',
     parameters: Type.Object({
-      thread: Type.String({ description: 'Thread channel id, e.g. "ch_1a2b3c4d..." (never a #channel:shortId display form).' }),
+      thread: Type.String({ description: 'Thread id, e.g. "ch_1a2b3c4d..." (never a #name:shortId display form).' }),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
     }),
     buildBody: (p) => ({ thread: p.thread, ...(p.limit != null ? { limit: p.limit } : {}) }),
@@ -863,9 +873,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
   {
     name: 'de_attachment_list',
     verb: 'attachment-list',
-    description: 'List attachments on a message or in a channel.',
+    description: 'List attachments on a message or in a conversation.',
     parameters: Type.Object({
-      target: Type.Optional(Type.String({ description: 'Channel target to list attachments in.' })),
+      target: Type.Optional(Type.String({ description: 'Group chat/DM/thread target to list attachments in.' })),
       message_id: Type.Optional(Type.String({ description: 'A specific comet_message_id to list attachments for.' })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
     }),
@@ -878,9 +888,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
   {
     name: 'de_task_list',
     verb: 'task-list',
-    description: 'List GenTeam tasks, optionally filtered by channel target, status, or assignee.',
+    description: 'List GenTeam tasks, optionally filtered by group chat or DM target, status, or assignee.',
     parameters: Type.Object({
-      target: Type.Optional(Type.String({ description: 'Channel target to scope tasks to.' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target to scope tasks to (tasks never live in threads).' })),
       status: Type.Optional(Type.String({ description: 'todo | in_progress | in_review | done.' })),
       assignee: Type.Optional(Type.String({ description: 'Assignee handle filter.' })),
     }),
@@ -894,12 +904,12 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_task_claim',
     verb: 'task-claim',
     description:
-      'Claim a GenTeam task by number (within a channel) or by task_id; or pass `message_id` (+ `target`) to convert a top-level message into a task and claim it in one step. Only the assignee should work a claimed task.',
+      'Claim a GenTeam task by number (within its group chat or DM) or by task_id; or pass `message_id` (+ `target`) to convert a top-level message into a task and claim it in one step. Only the assignee should work a claimed task.',
     parameters: Type.Object({
-      task_number: Type.Optional(Type.Integer({ minimum: 1, description: 'Channel-local task number, e.g. 3.' })),
+      task_number: Type.Optional(Type.Integer({ minimum: 1, description: 'Task number local to its group chat or DM, e.g. 3.' })),
       task_id: Type.Optional(Type.String({ description: 'Global task id.' })),
       message_id: Type.Optional(Type.String({ description: 'comet_message_id of a top-level message to convert to a task and claim.' })),
-      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number or message_id).' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number or message_id).' })),
       title: Type.Optional(Type.String({ description: 'Display title for the task when this claim converts a message into a new task; ignored for existing tasks.' })),
     }),
     buildBody: (p) => ({
@@ -918,7 +928,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
-      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number).' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
       title: Type.String({ description: 'The new display title.' }),
     }),
     buildBody: (p) => ({
@@ -935,7 +945,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
-      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number).' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
     }),
     buildBody: (p) => ({
       ...(p.task_number != null ? { task_number: p.task_number } : {}),
@@ -950,7 +960,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
-      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number).' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
       status: Type.Optional(Type.String()),
       assignee: Type.Optional(Type.String()),
       reason: Type.Optional(Type.String()),
@@ -971,7 +981,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
-      target: Type.Optional(Type.String({ description: 'Channel target (required with task_number).' })),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
     }),
     buildBody: (p) => ({
       ...(p.task_number != null ? { task_number: p.task_number } : {}),
@@ -986,7 +996,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       message_id: Type.String({ description: 'comet_message_id of the message to react to.' }),
       emoji: Type.String({ description: 'The emoji character(s), e.g. "👍".' }),
-      target: Type.Optional(Type.String({ description: 'Channel target the message is in.' })),
+      target: Type.Optional(Type.String({ description: 'Conversation target the message is in.' })),
     }),
     buildBody: (p) => ({ message_id: p.message_id, emoji: p.emoji, ...(p.target ? { target: p.target } : {}) }),
   },
@@ -997,7 +1007,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     parameters: Type.Object({
       message_id: Type.String({ description: 'comet_message_id of the message.' }),
       emoji: Type.String({ description: 'The emoji character(s) to remove.' }),
-      target: Type.Optional(Type.String({ description: 'Channel target the message is in.' })),
+      target: Type.Optional(Type.String({ description: 'Conversation target the message is in.' })),
     }),
     buildBody: (p) => ({ message_id: p.message_id, emoji: p.emoji, ...(p.target ? { target: p.target } : {}) }),
   },
@@ -1005,9 +1015,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_pin_add',
     verb: 'pin-add',
     description:
-      'Pin a channel message for all members — channel notices, decisions, key references; not ordinary replies.',
+      'Pin a group chat message for all members — group-wide notices, decisions, key references; not ordinary replies.',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel target the message is in, e.g. "#general".' }),
+      target: Type.String({ description: 'Group chat target the message is in, e.g. "#general".' }),
       message_id: Type.String({ description: 'comet_message_id of the message to pin.' }),
     }),
     buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
@@ -1016,9 +1026,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_pin_remove',
     verb: 'pin-remove',
     description:
-      'Unpin a channel message (if someone else pinned it, say so in the channel first).',
+      'Unpin a group chat message (if someone else pinned it, say so in the group chat first).',
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel target the message is in.' }),
+      target: Type.String({ description: 'Group chat target the message is in.' }),
       message_id: Type.String({ description: 'comet_message_id of the pinned message.' }),
     }),
     buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
@@ -1027,9 +1037,9 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_pin_list',
     verb: 'pin-list',
     description:
-      "List a GenTeam channel's pinned messages, newest first (the newest ones are also injected into your envelope).",
+      "List a GenTeam group chat's pinned messages, newest first (the newest ones are also injected into your envelope).",
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/thread target, e.g. "#general".' }),
+      target: Type.String({ description: 'Group chat/thread target, e.g. "#general".' }),
     }),
     buildBody: (p) => ({ target: p.target }),
   },
@@ -1051,13 +1061,19 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       post_to_channel: Type.Optional(
         Type.Boolean({
           description:
-            "Set true to reply to the task's ORIGIN channel instead of its thread. Only use after a send was rejected with `task_reply_requires_thread` and you deliberately want the origin channel.",
+            "Set true to reply to the task's ORIGIN group chat instead of its thread. Only use after a send was rejected with `task_reply_requires_thread` and you deliberately want the origin group chat.",
         }),
       ),
       dispatch: Type.Optional(
         Type.Boolean({
           description:
             'Set true to deliver to a conversation OTHER than the current turn\'s own (creator-started turns only). The send does NOT end your turn — still send your normal final reply afterwards.',
+        }),
+      ),
+      also_channel: Type.Optional(
+        Type.Boolean({
+          description:
+            'Thread targets only: also sync this message into the parent group chat (for conclusions the whole group chat should see).',
         }),
       ),
     }),
@@ -1071,6 +1087,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       ...(p.progress ? { progress: true } : {}),
       ...(p.post_to_channel ? { post_to_channel: true } : {}),
       ...(p.dispatch ? { dispatch: true } : {}),
+      ...(p.also_channel ? { also_channel: true } : {}),
     }),
   },
   {
@@ -1114,7 +1131,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_message_forward',
     verb: 'message-forward',
     description:
-      "Forward 1-5 messages from a conversation you can read to up to 5 channels or DMs you are a member of, as one snapshot card with an optional note (the note's @mentions notify). Never forward DM or private-channel content to a different audience unless the people in that conversation asked or it is plainly meant to be shared.",
+      'Request forwarding of 1-5 messages to up to 5 group chats or DMs you are a member of. Nothing is delivered until a human confirms the generated card. Never forward DM or private group-chat content to a different audience unless the people in that conversation asked or it is plainly meant to be shared.',
     parameters: Type.Object({
       message_ids: Type.Array(Type.String(), {
         minItems: 1,
@@ -1124,13 +1141,25 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       to: Type.Array(Type.String(), {
         minItems: 1,
         maxItems: 5,
-        description: 'Destination channel/DM targets (1-5), e.g. "#general" or "@dm:<channel_id>".',
+        description: 'Destination group chat/DM targets (1-5), e.g. "#general" or "@dm:<channel_id>".',
       }),
       note: Type.Optional(
-        Type.String({ description: "Optional note posted with the forwarded card; the note's @mentions notify." }),
+        // Keep in step with the runtime prompt's forward-note audience rule.
+        Type.String({
+          description:
+            'Optional note: YOUR message to the destination, delivered there verbatim alongside the forwarded messages once confirmed (its @mentions notify there). Write it for that audience, never for the confirmer.',
+        }),
+      ),
+      notice: Type.Optional(
+        // The OPPOSITE audience of `note`: one sentence for the SOURCE
+        // conversation's automatic pointer row (framework §7.1a).
+        Type.String({
+          description:
+            "Optional pointer-notice sentence: ONE short sentence in the conversation's language telling the requesting user the confirmation card is waiting in their DM with you. Posted automatically with their @mention prepended — write it without @-mentions. Used only when the card redirects to their DM.",
+        }),
       ),
       target: Type.Optional(
-        Type.String({ description: 'Source conversation the messages are in; defaults to the current conversation.' }),
+        Type.String({ description: 'Source conversation the messages are in; must be (and defaults to) the current conversation.' }),
       ),
     }),
     // The wire field for the note is `content` (same field a plain send uses).
@@ -1139,6 +1168,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       to: p.to,
       operation_id: randomUUID(),
       ...(p.note ? { content: p.note } : {}),
+      ...(p.notice ? { notice: p.notice } : {}),
       ...(p.target ? { target: p.target } : {}),
     }),
   },
@@ -1162,7 +1192,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     description:
       "Save (bookmark) a message to your creator's private saved-messages list. Only works in a turn your creator initiated (their message triggered this turn), and only for messages in conversations your creator can access. `message_id` must be a real comet_message_id (from the turn envelope, de_message_read, or de_message_search).",
     parameters: Type.Object({
-      target: Type.String({ description: 'Channel/DM/thread target the message is in, e.g. "#general" or "@dm:<channel_id>".' }),
+      target: Type.String({ description: 'Group chat/DM/thread target the message is in, e.g. "#general" or "@dm:<channel_id>".' }),
       message_id: Type.String({ description: 'comet_message_id of the message to save.' }),
     }),
     buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
@@ -1271,6 +1301,14 @@ function buildGenteamTools(toolCtx: any): any[] {
         )
       }
       const turn = currentTurn(state)
+      if (def.verb === 'share-project' && params?.add && params?.remove) {
+        // buildBody would let `add` win and silently drop the revoke —
+        // refuse before any request so no access changes.
+        return toolText(
+          'error: `add` and `remove` are mutually exclusive — no request was sent and no access changed. Retry with one of them.',
+          true,
+        )
+      }
       const body = def.buildBody(params ?? {}, turn)
       if (def.verb === 'message-send' && !body.target) {
         return toolText('error: no target — pass `target` (no current conversation to default to).', true)
@@ -1305,6 +1343,12 @@ function buildGenteamTools(toolCtx: any): any[] {
       metadata_only: Type.Optional(
         Type.Boolean({ description: 'Return only filename/mime/size without downloading the bytes.' }),
       ),
+      thumbnail: Type.Optional(
+        Type.Boolean({
+          description:
+            'Video only: download the preview JPEG; on THUMBNAIL_NOT_FOUND, retry without this option.',
+        }),
+      ),
     }),
     execute: async (
       _toolCallId: string,
@@ -1322,6 +1366,12 @@ function buildGenteamTools(toolCtx: any): any[] {
       if (!ids.attachment_ref && !ids.message_id) {
         return toolText('error: pass `attachment_ref` (e.g. "<message_id>:0") or `message_id`.', true)
       }
+      if (params?.thumbnail === true && params?.metadata_only === true) {
+        // The backend's metadata branch ignores `thumbnail`; refuse the
+        // ambiguous combo instead of silently returning pointer metadata.
+        return toolText('error: `thumbnail` cannot be combined with `metadata_only`.', true)
+      }
+      if (params?.thumbnail === true) ids.thumbnail = true
       try {
         // Cheap pointer-only mode: the plain JSON agent_tools call.
         if (params?.metadata_only === true) {

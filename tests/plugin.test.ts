@@ -228,6 +228,49 @@ test('a read tool POSTs verb + bearer to the right agent_tools endpoint', async 
   }
 })
 
+test('de_share_project refuses add together with remove (nothing sent)', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const { calls, restore } = installFakeFetch(() => ({ json: { status: 0, ok: true } }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const share = tools.find((t: any) => t.name === 'de_share_project')
+    const res = await share.execute('c1', { project_id: 'proj_1', add: 'current', remove: 'current' }, undefined)
+    // buildBody would let add win and silently drop the revoke — the tool
+    // must refuse before any request so no access changes.
+    assert.equal(res.isError, true)
+    assert.match(res.content[0].text, /mutually exclusive/)
+    assert.equal(calls.length, 0)
+  } finally {
+    restore()
+  }
+})
+
+test('de_share_project maps add/remove/neither onto the wire ops', async () => {
+  // The backend decides the notification/grant contract from exactly these
+  // fields; a dropped mapping silently turns a revoke into a read (op=get).
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const { calls, restore } = installFakeFetch(() => ({ json: { status: 0, ok: true } }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const share = tools.find((t: any) => t.name === 'de_share_project')
+    await share.execute('c1', { project_id: 'proj_1', add: 'current', permission: 'write' }, undefined)
+    assert.deepEqual(
+      { op: calls[0].body.op, add: calls[0].body.add, permission: calls[0].body.permission },
+      { op: 'set', add: 'current', permission: 'write' },
+    )
+    await share.execute('c2', { project_id: 'proj_1', remove: 'current' }, undefined)
+    assert.equal(calls[1].body.op, 'remove')
+    assert.equal(calls[1].body.remove, 'current')
+    assert.equal(calls[1].body.add, undefined)
+    await share.execute('c3', { project_id: 'proj_1' }, undefined)
+    assert.equal(calls[2].body.op, 'get')
+  } finally {
+    restore()
+  }
+})
+
 test('de_schedule_create sends only the cadence the model picked', async () => {
   // The backend rejects a body carrying two cadences, so an absent optional
   // must be OMITTED, not sent as undefined/null.
@@ -283,14 +326,15 @@ test('de_message_send defaults target + forwards progress/post_to_channel + coun
   try {
     const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
     const send = tools.find((t: any) => t.name === 'de_message_send')
-    // post_to_channel escape hatch is forwarded.
-    await send.execute('call-2', { content: 'hello team', progress: true, post_to_channel: true }, undefined)
+    // post_to_channel escape hatch + also_channel thread broadcast are forwarded.
+    await send.execute('call-2', { content: 'hello team', progress: true, post_to_channel: true, also_channel: true }, undefined)
     assert.equal(calls[0].url, 'https://example.test/api/digital-employee/agent_tools/message-send')
     assert.equal(calls[0].body.verb, 'message-send')
     assert.equal(calls[0].body.content, 'hello team')
     assert.equal(calls[0].body.target, '#all', 'target defaults to the current turn reply_target')
     assert.equal(calls[0].body.progress, true, 'progress forwarded')
     assert.equal(calls[0].body.post_to_channel, true, 'post_to_channel forwarded')
+    assert.equal(calls[0].body.also_channel, true, 'also_channel forwarded')
     assert.equal(turn.sentCount, 1, 'a successful send is counted')
   } finally {
     restore()
