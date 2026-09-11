@@ -30,6 +30,8 @@ import {
   DE_TOOL_NAMES,
   DE_TOOL_DEFS,
   dispatchTurnToAgent,
+  decideRotation,
+  GENTEAM_SESSION_ROTATION_RECAP,
   connectionsByAccount,
   runGenteamMonitor,
   plugin,
@@ -228,6 +230,31 @@ test('a read tool POSTs verb + bearer to the right agent_tools endpoint', async 
   }
 })
 
+test('de_message_read preserves the creator-read setting token through its error bridge', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const detail = {
+    ok: false,
+    code: 'creator_read_disabled',
+    message: 'your creator is a member of this group chat, but creator read access is disabled',
+    instruction_for_agent:
+      'Do not retry. Only your creator can enable “Read my group chats” in your Profile; it shares every group chat they are in with you as read-only (DMs excluded). If the requester is your creator, include [settings:profile:read-group-chats]; otherwise tell them to ask your creator. The choice is theirs.',
+  }
+  const { restore } = installFakeFetch(() => ({ status: 403, json: { detail } }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const read = tools.find((t: any) => t.name === 'de_message_read')
+    const res = await read.execute('call-creator-read-disabled', { target: '#creator-group' }, undefined)
+
+    assert.equal(res.isError, true)
+    assert.match(res.content[0].text, /creator_read_disabled/)
+    assert.match(res.content[0].text, /\[settings:profile:read-group-chats\]/)
+    assert.match(res.content[0].text, /otherwise tell them to ask your creator/)
+  } finally {
+    restore()
+  }
+})
+
 test('de_share_project refuses add together with remove (nothing sent)', async () => {
   const state = fakeConnection()
   connectionsByAccount.set('default', state)
@@ -341,7 +368,7 @@ test('de_message_send defaults target + forwards progress/post_to_channel + coun
   }
 })
 
-test('de_task_claim forwards message_id (create-and-claim from a message)', async () => {
+test('de_task_claim forwards message_id (claim the task bound to a message)', async () => {
   const state = fakeConnection()
   connectionsByAccount.set('default', state)
   const { calls, restore } = installFakeFetch(() => ({ json: { status: 0 } }))
@@ -1427,9 +1454,103 @@ test('every de tool name is declared in the manifest contracts.tools', () => {
   for (const name of DE_TOOL_NAMES) {
     assert.ok(declared.includes(name), `${name} missing from openclaw.plugin.json contracts.tools`)
   }
-  for (const name of ['de_message_search', 'de_message_edit', 'de_message_delete', 'de_message_forward']) {
+  for (const name of ['de_message_search', 'de_message_edit', 'de_message_delete', 'de_message_forward', 'de_reply_claim']) {
     assert.ok(DE_TOOL_NAMES.includes(name), `${name} missing from DE_TOOL_NAMES`)
   }
+})
+
+test('de_reply_claim buildBody forwards message_id only when given', () => {
+  const claim = DE_TOOL_DEFS.find((d) => d.name === 'de_reply_claim')
+  assert.ok(claim, 'de_reply_claim must be a declared tool')
+  assert.equal(claim!.verb, 'reply-claim')
+  assert.deepEqual(claim!.buildBody({ message_id: 'm1' }, undefined), { message_id: 'm1' })
+  // Bare call: the backend defaults message_id to the message that woke the turn.
+  assert.deepEqual(claim!.buildBody({}, undefined), {})
+})
+
+test('a won, retargeted de_reply_claim moves the turn reply target onto the thread', async () => {
+  // The backend moves the running row onto the message's thread when the
+  // claim wins; the turn's default target must follow so the next
+  // target-less de_message_send lands in that thread, not the stale channel.
+  const state = fakeConnection()
+  const turn = { turnId: 'turn-rc', replyTarget: '#all', abort: new AbortController(), sentCount: 0 }
+  state.turns.set('turn-rc', turn)
+  connectionsByAccount.set('default', state)
+  const { calls, restore } = installFakeFetch((url) =>
+    url.endsWith('/reply-claim')
+      ? {
+          json: {
+            ok: true,
+            message_id: 'm1',
+            shared: true,
+            claimed: true,
+            claim_result: 'won',
+            retargeted: true,
+            thread_target: 'thread:t1',
+            held_by: { type: 'agent', id: 'agent_me', display_name: 'Me' },
+          },
+        }
+      : { json: { status: 0, comet_message_id: 'm2' } },
+  )
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const claim = tools.find((t: any) => t.name === 'de_reply_claim')
+    await claim.execute('c1', {}, undefined)
+    assert.equal(calls[0].url, 'https://example.test/api/digital-employee/agent_tools/reply-claim')
+    assert.deepEqual(calls[0].body, { verb: 'reply-claim' })
+    assert.equal(turn.replyTarget, 'thread:t1', 'the turn follows the claimed thread')
+    assert.equal(turn.sentCount, 0, 'a claim is not a visible send')
+
+    const send = tools.find((t: any) => t.name === 'de_message_send')
+    await send.execute('c2', { content: 'on it' }, undefined)
+    assert.equal(calls[1].body.verb, 'message-send')
+    assert.equal(calls[1].body.target, 'thread:t1', 'a target-less send lands in the claimed thread')
+    assert.equal(turn.sentCount, 1)
+  } finally {
+    restore()
+  }
+})
+
+test('de_reply_claim leaves the turn reply target alone unless the claim was won AND retargeted', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const heldByOther = { type: 'agent', id: 'agent_other', display_name: 'Other' }
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['claimed:false', { ok: true, claimed: false, retargeted: false, thread_target: 'thread:t1', held_by: heldByOther }],
+    ['retargeted:false', { ok: true, claimed: true, retargeted: false, thread_target: 'thread:t1' }],
+    ['ok:false', { ok: false, claimed: true, retargeted: true, thread_target: 'thread:t1' }],
+    ['non-string thread_target', { ok: true, claimed: true, retargeted: true, thread_target: 42 }],
+    ['empty thread_target', { ok: true, claimed: true, retargeted: true, thread_target: '   ' }],
+    ['missing thread_target', { ok: true, claimed: true, retargeted: true }],
+  ]
+  let response: Record<string, unknown> = {}
+  const { restore } = installFakeFetch(() => ({ json: response }))
+  try {
+    const tools = buildGenteamTools({ messageChannel: 'genteam', agentAccountId: 'default' })
+    const claim = tools.find((t: any) => t.name === 'de_reply_claim')
+    for (const [label, json] of cases) {
+      response = json
+      const turn = { turnId: `turn-${label}`, replyTarget: '#all', abort: new AbortController(), sentCount: 0 }
+      state.turns.clear()
+      state.turns.set(turn.turnId, turn)
+      await claim.execute('c', { message_id: 'm1' }, undefined)
+      assert.equal(turn.replyTarget, '#all', `${label}: replyTarget must be unchanged`)
+      assert.equal(turn.sentCount, 0, `${label}: a claim is not a visible send`)
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('de_task_claim buildBody emits create:true only when the model set it', () => {
+  const claim = DE_TOOL_DEFS.find((d) => d.name === 'de_task_claim')
+  assert.ok(claim)
+  assert.deepEqual(claim!.buildBody({ message_id: 'm1', create: true }, undefined), {
+    message_id: 'm1',
+    create: true,
+  })
+  assert.deepEqual(claim!.buildBody({ message_id: 'm1' }, undefined), { message_id: 'm1' })
+  assert.deepEqual(claim!.buildBody({ message_id: 'm1', create: false }, undefined), { message_id: 'm1' })
 })
 
 test('de_message_search forwards query/target/limit; optionals omitted', () => {
@@ -1651,4 +1772,247 @@ test('monitor treats auth-exchange HTTP 401 as fatal but retries other failures'
     transient.restore()
   }
   assert.ok(transient.calls.length >= 2)
+})
+
+// ---------------------------------------------------------------------------
+// Context rotation — reset the session before OpenClaw would compact it
+// ---------------------------------------------------------------------------
+
+const ROTATION_KEY = 'agent:main:genteam:occ_test:#all'
+
+function fakeSessionStore(initial: Record<string, any>) {
+  const entries: Record<string, any> = { ...initial }
+  const reads: any[] = []
+  const agentSession = {
+    getSessionEntry(params: any) {
+      reads.push(params)
+      return entries[params.sessionKey]
+    },
+  }
+  return { entries, reads, agentSession }
+}
+
+// A channel runtime whose dispatch mimics OpenClaw: a bare reset command rolls
+// the entry under the SAME key to a new session id (unless the gateway refuses
+// it) and acknowledges statically; an envelope dispatch delivers the given
+// native payloads and persists the post-turn context estimate.
+function rotationChannelRuntime(
+  store: ReturnType<typeof fakeSessionStore>,
+  opts: { resetWorks?: boolean; durableReset?: boolean; deliverBlocks?: any[]; afterTurnTotal?: number } = {},
+) {
+  const dispatches: any[] = []
+  const runtime = {
+    reply: {
+      finalizeInboundContext: (c: any) => c,
+      async dispatchReplyWithBufferedBlockDispatcher(params: any) {
+        dispatches.push(params)
+        const body = String(params.ctx.Body)
+        const key = params.ctx.SessionKey
+        if (body === '/new' || body === '/reset') {
+          if (opts.durableReset) {
+            // Newer gateways keep the session id and zero the estimate instead.
+            store.entries[key] = { ...store.entries[key], totalTokens: 0, totalTokensFresh: true, contextTokens: undefined }
+          } else if (opts.resetWorks !== false) {
+            store.entries[key] = { sessionId: `sid-${dispatches.length}`, sessionStartedAt: 1 }
+          }
+          await params.dispatcherOptions.deliver({ text: '✅ New session started.' }, { kind: 'final' })
+          return {}
+        }
+        for (const payload of opts.deliverBlocks ?? []) {
+          await params.dispatcherOptions.deliver(payload, { kind: 'final' })
+        }
+        if (opts.afterTurnTotal !== undefined) {
+          store.entries[key] = {
+            ...(store.entries[key] ?? { sessionId: 'sid-0' }),
+            totalTokens: opts.afterTurnTotal,
+            totalTokensFresh: true,
+          }
+        }
+        return {}
+      },
+    },
+    session: { resolveStorePath: () => '/tmp/store', recordInboundSession: async () => {} },
+  }
+  return { runtime, dispatches }
+}
+
+function captureLog() {
+  const lines: string[] = []
+  const log = {
+    info: (m: string) => lines.push(m),
+    warn: (m: string) => lines.push(m),
+    error: (m: string) => lines.push(m),
+    debug() {},
+  }
+  return { log, lines }
+}
+
+function rotationGatewayCtx(channelRuntime: any, agentSession: any, log: any = NOOP_LOG, cfg: any = {}) {
+  return {
+    cfg,
+    accountId: 'default',
+    abortSignal: new AbortController().signal,
+    log,
+    channelRuntime,
+    agentSession,
+  } as any
+}
+
+const FAT_ENTRY = { sessionId: 'sid-0', totalTokens: 150_000, contextTokens: 200_000, totalTokensFresh: true }
+
+test('decideRotation: rotates at the model-window-capped point, never on stale or unarmed readings', () => {
+  // No knob → never rotate, whatever the entry says.
+  assert.equal(decideRotation(FAT_ENTRY, undefined, {}).rotate, false)
+  assert.equal(decideRotation(undefined, 300_000, {}).rotate, false)
+  // 200k window, defaults: 200k - 20k reserve - 4k soft - 40k headroom = 136k,
+  // well below the 300k backend ceiling.
+  const armed = decideRotation(FAT_ENTRY, 300_000, {})
+  assert.deepEqual(armed, { rotate: true, ctxTokens: 150_000, effectiveThresholdTokens: 136_000 })
+  assert.equal(decideRotation({ ...FAT_ENTRY, totalTokens: 120_000 }, 300_000, {}).rotate, false)
+  // OpenClaw marks the persisted total stale right after its own compaction.
+  assert.equal(decideRotation({ ...FAT_ENTRY, totalTokens: 190_000, totalTokensFresh: false }, 300_000, {}).rotate, false)
+  // Unknown window → only the backend ceiling applies.
+  assert.equal(decideRotation({ sessionId: 's', totalTokens: 190_000 }, 300_000, {}).rotate, false)
+  assert.equal(decideRotation({ sessionId: 's', totalTokens: 300_000 }, 300_000, {}).rotate, true)
+  // An operator-raised compaction reserve pulls the point down with it.
+  const reserved = decideRotation({ ...FAT_ENTRY, totalTokens: 100_000 }, 300_000, {
+    agents: { defaults: { compaction: { reserveTokensFloor: 80_000 } } },
+  })
+  assert.deepEqual(reserved, { rotate: true, ctxTokens: 100_000, effectiveThresholdTokens: 76_000 })
+  // A tiny window floors at 64k so such sessions keep OpenClaw's compaction.
+  assert.equal(decideRotation({ sessionId: 's', totalTokens: 30_000, contextTokens: 32_000 }, 300_000, {}).effectiveThresholdTokens, 64_000)
+  assert.equal(decideRotation({ sessionId: 's', totalTokens: 30_000, contextTokens: 32_000 }, 300_000, {}).rotate, false)
+})
+
+test('rotation: resets the session in place with /new, verifies it, then runs the envelope with a recap', async () => {
+  const { log, lines } = captureLog()
+  const state = fakeConnection({ log })
+  connectionsByAccount.set('default', state)
+  const store = fakeSessionStore({ [ROTATION_KEY]: FAT_ENTRY })
+  const { runtime, dispatches } = rotationChannelRuntime(store, { afterTurnTotal: 9_000 })
+  const sent: any[] = []
+  const { restore } = installFakeFetch(() => ({ json: { status: 0 } }))
+  try {
+    await dispatchTurnToAgent(
+      state,
+      rotationGatewayCtx(runtime, store.agentSession, log),
+      baseFrame({ context_rotate_threshold_tokens: 300_000 }),
+      fakeWs(sent),
+    )
+  } finally {
+    restore()
+  }
+  assert.equal(dispatches.length, 2, 'reset command, then the envelope')
+  assert.equal(dispatches[0].ctx.Body, '/new')
+  assert.equal(dispatches[0].ctx.SessionKey, ROTATION_KEY, 'the reset rides the SAME session key')
+  assert.equal(dispatches[0].ctx.CommandAuthorized, true)
+  assert.equal(dispatches[0].replyOptions.timeoutOverrideSeconds, 120)
+  assert.equal(dispatches[1].ctx.SessionKey, ROTATION_KEY)
+  assert.ok(dispatches[1].ctx.Body.startsWith(GENTEAM_SESSION_ROTATION_RECAP + '\n\n'), 'recap prefixed once')
+  assert.ok(dispatches[1].ctx.Body.endsWith('[target=#all] @alice: hello'), 'envelope kept verbatim')
+  const done = sent.find((f) => f.type === 'turn.done')
+  assert.ok(done, 'turn.done emitted')
+  assert.deepEqual(done.usage, { rotated: true, rotated_from_ctx_tokens: 150_000, ctx_tokens: 9_000 })
+  assert.ok(lines.some((l) => l.includes('[S] de_openclaw_context_rotated') && l.includes('ctx_tokens=150000') && l.includes('threshold=136000')))
+})
+
+test('rotation: without the backend knob the turn runs unrotated and still reports ctx_tokens', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const store = fakeSessionStore({ [ROTATION_KEY]: FAT_ENTRY })
+  const { runtime, dispatches } = rotationChannelRuntime(store, { afterTurnTotal: 151_000 })
+  const sent: any[] = []
+  const { restore } = installFakeFetch(() => ({ json: { status: 0 } }))
+  try {
+    await dispatchTurnToAgent(state, rotationGatewayCtx(runtime, store.agentSession), baseFrame(), fakeWs(sent))
+  } finally {
+    restore()
+  }
+  assert.equal(dispatches.length, 1)
+  assert.equal(dispatches[0].ctx.Body, '[target=#all] @alice: hello')
+  assert.deepEqual(sent.find((f) => f.type === 'turn.done').usage, { rotated: false, ctx_tokens: 151_000 })
+})
+
+test('rotation: a refused reset is detected — no recap, rotated=false, loud log', async () => {
+  const { log, lines } = captureLog()
+  const state = fakeConnection({ log })
+  connectionsByAccount.set('default', state)
+  const store = fakeSessionStore({ [ROTATION_KEY]: FAT_ENTRY })
+  const { runtime, dispatches } = rotationChannelRuntime(store, { resetWorks: false })
+  const sent: any[] = []
+  const { restore } = installFakeFetch(() => ({ json: { status: 0 } }))
+  try {
+    await dispatchTurnToAgent(
+      state,
+      rotationGatewayCtx(runtime, store.agentSession, log),
+      baseFrame({ context_rotate_threshold_tokens: 300_000 }),
+      fakeWs(sent),
+    )
+  } finally {
+    restore()
+  }
+  assert.equal(dispatches.length, 2)
+  assert.equal(dispatches[1].ctx.Body, '[target=#all] @alice: hello', 'no recap without a verified reset')
+  assert.equal(sent.find((f) => f.type === 'turn.done').usage.rotated, false)
+  assert.ok(lines.some((l) => l.includes('[S] de_openclaw_context_reset_not_applied') && l.includes('ctx_tokens=150000')))
+})
+
+test('rotation: always sends the literal /new, recognises a durable (same-id) reset, survives a gateway without the session API', async () => {
+  const state = fakeConnection()
+  connectionsByAccount.set('default', state)
+  const store = fakeSessionStore({ [ROTATION_KEY]: FAT_ENTRY })
+  // Only /new and /reset get OpenClaw's static acknowledgement; a renamed
+  // trigger would run the model on a greeting prompt, so the config is ignored.
+  const durable = rotationChannelRuntime(store, { durableReset: true })
+  const sent: any[] = []
+  const { restore } = installFakeFetch(() => ({ json: { status: 0 } }))
+  try {
+    await dispatchTurnToAgent(
+      state,
+      rotationGatewayCtx(durable.runtime, store.agentSession, NOOP_LOG, { session: { resetTriggers: ['/fresh', '/new'] } }),
+      baseFrame({ context_rotate_threshold_tokens: 300_000 }),
+      fakeWs(sent),
+    )
+    assert.equal(durable.dispatches[0].ctx.Body, '/new')
+    assert.ok(durable.dispatches[1].ctx.Body.startsWith(GENTEAM_SESSION_ROTATION_RECAP), 'same-id reset still counts as rotated')
+    assert.equal(sent.find((f) => f.type === 'turn.done').usage.rotated, true)
+
+    // Old gateway: no api.runtime.agent.session → plain turn, usage without ctx_tokens.
+    const legacy = rotationChannelRuntime(fakeSessionStore({ [ROTATION_KEY]: FAT_ENTRY }))
+    const sent2: any[] = []
+    await dispatchTurnToAgent(
+      state,
+      rotationGatewayCtx(legacy.runtime, undefined),
+      baseFrame({ context_rotate_threshold_tokens: 300_000 }),
+      fakeWs(sent2),
+    )
+    assert.equal(legacy.dispatches.length, 1)
+    assert.deepEqual(sent2.find((f) => f.type === 'turn.done').usage, { rotated: false })
+  } finally {
+    restore()
+  }
+})
+
+test('an OpenClaw-native run-failure payload is never posted; the turn still completes as turn.done', async () => {
+  const { log, lines } = captureLog()
+  const state = fakeConnection({ log })
+  connectionsByAccount.set('default', state)
+  const store = fakeSessionStore({})
+  const { runtime } = rotationChannelRuntime(store, {
+    deliverBlocks: [
+      { text: '⚠️ Context is too large and auto-compaction could not recover this turn. Try again, use /compact, or use /new to start a fresh session.', isError: true },
+    ],
+  })
+  const sent: any[] = []
+  const { calls, restore } = installFakeFetch(() => ({ json: { status: 0 } }))
+  try {
+    await dispatchTurnToAgent(state, rotationGatewayCtx(runtime, store.agentSession, log), baseFrame(), fakeWs(sent))
+  } finally {
+    restore()
+  }
+  assert.equal(calls.find((c) => c.url.endsWith('/agent_tools/message-send')), undefined, 'nothing posted to the channel')
+  assert.ok(sent.find((f) => f.type === 'turn.done'))
+  assert.equal(sent.find((f) => f.type === 'turn.error'), undefined)
+  assert.ok(lines.some((l) => l.includes('failure payload suppressed') && l.includes('Context is too large')))
+  assert.ok(lines.some((l) => l.includes('de_openclaw_turn_no_reply') && l.includes('failure_payload=true')))
 })

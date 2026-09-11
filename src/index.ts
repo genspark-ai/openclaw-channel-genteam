@@ -226,6 +226,9 @@ interface TurnStartFrame {
   system_prompt_text?: string
   system_prompt_hash?: string
   system_prompt_version?: number
+  // Context-rotation budget (only when the backend arms it; absent = never
+  // rotate) — see the context-rotation section.
+  context_rotate_threshold_tokens?: number
 }
 
 // Gateway context passed from startAccount.
@@ -235,6 +238,9 @@ interface GatewayCtx {
   abortSignal: AbortSignal
   log: any
   channelRuntime: any
+  // api.runtime.agent.session (feature-detected; absent = no rotation, no
+  // ctx_tokens readout).
+  agentSession?: any
   setStatus?: (patch: Record<string, any>) => void
 }
 
@@ -252,6 +258,17 @@ interface ActiveTurn {
   // no-reply case (a turn that changes nothing visible); NOT a delivery
   // fallback.
   sentCount: number
+  // Session scope the turn runs on, to read its context estimate back for
+  // the turn.done usage report. Set by dispatchTurnToAgent; tool-only
+  // fixtures omit them.
+  sessionKey?: string
+  sessionAgentId?: string
+  storePath?: string
+  rotated?: boolean
+  rotatedFromCtxTokens?: number
+  // An OpenClaw-native run-failure payload (isError) was observed and
+  // suppressed this turn.
+  failurePayloadSeen?: boolean
 }
 
 // Auth state shared with the WS connection + write-back + the de tools.
@@ -756,7 +773,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     name: 'de_server_info',
     verb: 'server-info',
     description:
-      'Get the current GenTeam server context: server name, the group chats/DMs this agent can see, and members. Use this to discover where you can post and who is present.',
+      'Get the current GenTeam workspace context: the group chats/DMs this agent can see, and members. Use this to discover where you can post and who is present.',
     parameters: Type.Object({}),
     buildBody: () => ({}),
   },
@@ -888,37 +905,53 @@ const DE_TOOL_DEFS: DeToolDef[] = [
   {
     name: 'de_task_list',
     verb: 'task-list',
-    description: 'List GenTeam tasks, optionally filtered by group chat or DM target, status, or assignee.',
+    description: 'List GenTeam tasks, optionally filtered by group chat or DM target, status, assignee, or tags.',
     parameters: Type.Object({
       target: Type.Optional(Type.String({ description: 'Group chat or DM target to scope tasks to (tasks never live in threads).' })),
       status: Type.Optional(Type.String({ description: 'todo | in_progress | in_review | done.' })),
       assignee: Type.Optional(Type.String({ description: 'Assignee handle filter.' })),
+      tags: Type.Optional(Type.String({ description: 'Tag filter: comma list of bug, feature, research, chore — or "untagged" for tasks with no tags.' })),
     }),
     buildBody: (p) => ({
       ...(p.target ? { target: p.target } : {}),
       ...(p.status ? { status: p.status } : {}),
       ...(p.assignee ? { assignee: p.assignee } : {}),
+      ...(p.tags ? { tags: p.tags } : {}),
     }),
   },
   {
     name: 'de_task_claim',
     verb: 'task-claim',
     description:
-      'Claim a GenTeam task by number (within its group chat or DM) or by task_id; or pass `message_id` (+ `target`) to convert a top-level message into a task and claim it in one step. Only the assignee should work a claimed task.',
+      'Claim a GenTeam task by number (within its group chat or DM) or by task_id; or pass `message_id` (+ `target`) to claim the task bound to a message; add `create=true` only when the user asked for a task. Only the assignee should work a claimed task.',
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1, description: 'Task number local to its group chat or DM, e.g. 3.' })),
       task_id: Type.Optional(Type.String({ description: 'Global task id.' })),
-      message_id: Type.Optional(Type.String({ description: 'comet_message_id of a top-level message to convert to a task and claim.' })),
+      message_id: Type.Optional(Type.String({ description: 'comet_message_id of a top-level message whose task to claim.' })),
       target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number or message_id).' })),
-      title: Type.Optional(Type.String({ description: 'Display title for the task when this claim converts a message into a new task; ignored for existing tasks.' })),
+      create: Type.Optional(Type.Boolean({ description: 'Set true ONLY when the user explicitly asked for a task to be created/tracked; without it message_id only claims a task that already exists.' })),
+      title: Type.Optional(Type.String({ description: 'Display title for the task when `create=true` makes one from the message; ignored for existing tasks.' })),
+      tags: Type.Optional(Type.String({ description: 'Comma list of bug, feature, research, chore — classifies the task, replacing its whole tag set.' })),
     }),
     buildBody: (p) => ({
       ...(p.task_number != null ? { task_number: p.task_number } : {}),
       ...(p.task_id ? { task_id: p.task_id } : {}),
       ...(p.message_id ? { message_id: p.message_id } : {}),
       ...(p.target ? { target: p.target } : {}),
+      ...(p.create ? { create: true } : {}),
       ...(p.title ? { title: p.title } : {}),
+      ...(p.tags ? { tags: p.tags } : {}),
     }),
+  },
+  {
+    name: 'de_reply_claim',
+    verb: 'reply-claim',
+    description:
+      'Claim the reply to one GenTeam message marked "Shared request". Run it before any work or other tool calls for THAT message. claimed=true: do the work and reply at the returned thread_target. claimed=false: do no further work and send no text for THAT message; at most one de_reaction_add is allowed. Continue all other outstanding requests in the turn under their own rules, and end only when none requires further work. message_id defaults to the message that woke this turn; pass the indicated message ID for an absorbed request.',
+    parameters: Type.Object({
+      message_id: Type.Optional(Type.String({ description: 'comet_message_id of the shared message; defaults to the message that woke this turn.' })),
+    }),
+    buildBody: (p) => ({ ...(p.message_id ? { message_id: p.message_id } : {}) }),
   },
   {
     name: 'de_task_rename',
@@ -954,24 +987,42 @@ const DE_TOOL_DEFS: DeToolDef[] = [
     }),
   },
   {
+    name: 'de_task_assign',
+    verb: 'task-assign',
+    description:
+      'Assign or reassign a non-terminal task to an active channel member without changing status; any channel agent may reassign. Use de_task_claim to take unassigned work. Self-assignment accepts a handoff, but a lost claim is final. Reassigning to the current assignee is a no-op. On wake_suppressed, tell the requester the assignment was stored without waking the agent.',
+    parameters: Type.Object({
+      task_number: Type.Optional(Type.Integer({ minimum: 1 })),
+      task_id: Type.Optional(Type.String()),
+      target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
+      assignee: Type.String({ description: 'The new assignee: a mention token like "@[Name](agent_1a2b…)", "agent:<id>" / "human:<id>", or a bare actor id.' }),
+    }),
+    buildBody: (p) => ({
+      ...(p.task_number != null ? { task_number: p.task_number } : {}),
+      ...(p.task_id ? { task_id: p.task_id } : {}),
+      ...(p.target ? { target: p.target } : {}),
+      assignee: p.assignee,
+    }),
+  },
+  {
     name: 'de_task_update',
     verb: 'task-update',
-    description: 'Update a GenTeam task: change status, assignee, or record a reason. Status is one of todo | in_progress | in_review | done.',
+    description: 'Update a GenTeam task\'s status (todo | in_progress | in_review | done), optionally recording a reason, and/or replace its tags. To change the assignee use de_task_assign instead.',
     parameters: Type.Object({
       task_number: Type.Optional(Type.Integer({ minimum: 1 })),
       task_id: Type.Optional(Type.String()),
       target: Type.Optional(Type.String({ description: 'Group chat or DM target (required with task_number).' })),
       status: Type.Optional(Type.String()),
-      assignee: Type.Optional(Type.String()),
       reason: Type.Optional(Type.String()),
+      tags: Type.Optional(Type.String({ description: 'Comma list of bug, feature, research, chore — replaces the task\'s whole tag set.' })),
     }),
     buildBody: (p) => ({
       ...(p.task_number != null ? { task_number: p.task_number } : {}),
       ...(p.task_id ? { task_id: p.task_id } : {}),
       ...(p.target ? { target: p.target } : {}),
       ...(p.status ? { status: p.status } : {}),
-      ...(p.assignee ? { assignee: p.assignee } : {}),
       ...(p.reason ? { reason: p.reason } : {}),
+      ...(p.tags ? { tags: p.tags } : {}),
     }),
   },
   {
@@ -1067,7 +1118,7 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       dispatch: Type.Optional(
         Type.Boolean({
           description:
-            'Set true to deliver to a conversation OTHER than the current turn\'s own (creator-started turns only). The send does NOT end your turn — still send your normal final reply afterwards.',
+            'Set true to deliver to a conversation OTHER than the current turn\'s own when the backend authorizes it: a creator-started turn, a turn started by a trusted collaborator, the canonical thread of an open task you are currently assigned to (any turn), or a group chat on your creator\'s dispatch allowlist. A rejection carrying `dispatch_available: true` means retry the same send with this flag. The send does NOT end your turn — still send your normal final reply afterwards.',
         }),
       ),
       also_channel: Type.Optional(
@@ -1171,41 +1222,6 @@ const DE_TOOL_DEFS: DeToolDef[] = [
       ...(p.notice ? { notice: p.notice } : {}),
       ...(p.target ? { target: p.target } : {}),
     }),
-  },
-  // Saved Messages: the three verbs operate the CREATOR's private bookmark
-  // set and work only inside turns the creator initiated (backend-enforced;
-  // other turns get TOOL_OWNER_ONLY). No operation_id — the backend row id is
-  // deterministic per (owner, server, message), so retries are idempotent.
-  {
-    name: 'de_saved_list',
-    verb: 'saved-list',
-    description:
-      "List your creator's saved (bookmarked) messages, newest-first (index 1 = the most recently saved). Only works in a turn your creator initiated (their message triggered this turn). Each item's `preview` is truncated — before acting on a saved message, read the full text with de_message_read using the item's read_hint target as `target` plus around_message=<comet_message_id> (bookmarks can live in conversations other than the current one). Never repeat saved-list content where anyone other than your creator can read it, unless your creator explicitly asked.",
-    parameters: Type.Object({
-      limit: Type.Optional(Type.Integer({ minimum: 1, description: 'Max saved items to return (backend default/cap applies).' })),
-    }),
-    buildBody: (p) => ({ ...(p.limit != null ? { limit: p.limit } : {}) }),
-  },
-  {
-    name: 'de_saved_add',
-    verb: 'saved-add',
-    description:
-      "Save (bookmark) a message to your creator's private saved-messages list. Only works in a turn your creator initiated (their message triggered this turn), and only for messages in conversations your creator can access. `message_id` must be a real comet_message_id (from the turn envelope, de_message_read, or de_message_search).",
-    parameters: Type.Object({
-      target: Type.String({ description: 'Group chat/DM/thread target the message is in, e.g. "#general" or "@dm:<channel_id>".' }),
-      message_id: Type.String({ description: 'comet_message_id of the message to save.' }),
-    }),
-    buildBody: (p) => ({ target: p.target, message_id: p.message_id }),
-  },
-  {
-    name: 'de_saved_remove',
-    verb: 'saved-remove',
-    description:
-      "Remove a message from your creator's saved-messages list by its comet_message_id (shown in de_saved_list output). Only works in a turn your creator initiated (their message triggered this turn). Removing an id that is not saved is a no-op.",
-    parameters: Type.Object({
-      message_id: Type.String({ description: 'comet_message_id of the saved message to remove.' }),
-    }),
-    buildBody: (p) => ({ message_id: p.message_id }),
   },
   {
     name: 'de_schedule_create',
@@ -1315,6 +1331,21 @@ function buildGenteamTools(toolCtx: any): any[] {
       }
       try {
         const res = await callAgentTool(state, def.verb, body, signal)
+        // A won reply claim moved the backend's running row onto the
+        // message's thread; the turn's own default target must follow, or
+        // the next target-less send re-sends the stale channel and 409s.
+        if (
+          def.verb === 'reply-claim' &&
+          res.ok &&
+          res.json?.ok === true &&
+          res.json.claimed === true &&
+          res.json.retargeted === true &&
+          turn &&
+          typeof res.json.thread_target === 'string' &&
+          res.json.thread_target.trim()
+        ) {
+          turn.replyTarget = res.json.thread_target
+        }
         if (VISIBLE_SEND_VERBS.has(def.verb) && res.ok && turn) turn.sentCount += 1
         return toolResultFromCall(res)
       } catch (e: any) {
@@ -1822,6 +1853,142 @@ function connectGenteamWs(opts: {
 // (which replies via the de_message_send tool), ack.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Context rotation — reset the session before OpenClaw would compact it
+// ---------------------------------------------------------------------------
+//
+// Once a session passes OpenClaw's compaction threshold every inbound message
+// must first survive a 180 s-bounded summarisation of the whole history; on a
+// large session that fails identically each time and the turn ends silent.
+// GenTeam agents recover from a fresh session on their own (memory files +
+// de_message_read/de_message_search), so the plugin resets the session first,
+// with OpenClaw's own bare reset command on the same session key — verified by
+// re-reading the entry, and never posting the acknowledgement.
+
+// OpenClaw's preflight-trigger inputs (reserveTokensFloor default, preflight
+// softThresholdTokens default) plus room for one tool-heavy turn's growth: the
+// effective rotation point is the backend threshold capped by
+// contextTokens - reserve - soft - headroom.
+const GENTEAM_ROTATION_RESERVE_MIN_TOKENS = 20_000
+const GENTEAM_ROTATION_SOFT_TOKENS = 4_000
+const GENTEAM_ROTATION_HEADROOM_TOKENS = 40_000
+// Floor for the capped point: a tiny-window model would otherwise rotate every
+// turn — such sessions keep OpenClaw's own compaction.
+const GENTEAM_ROTATION_MIN_TOKENS = 64_000
+// Literal `/new`: only `/new` and `/reset` are intercepted by OpenClaw with a
+// static acknowledgement; any other configured reset trigger resets the session
+// but then RUNS the model on a fresh-session greeting prompt. The timeout only
+// bounds a gateway that hands the command to the model anyway.
+const GENTEAM_SESSION_RESET_COMMAND = '/new'
+const GENTEAM_SESSION_RESET_TIMEOUT_SECONDS = 120
+
+// Prefixed onto the first envelope after a rotation, as one message (a second
+// send would start a second response loop). Only the actionable constraints —
+// the rest is already in the system prompt.
+const GENTEAM_SESSION_ROTATION_RECAP =
+  '## Fresh session\n' +
+  '\n' +
+  'Prior in-session reasoning and tool output are unavailable. Re-verify' +
+  ' files/running work before following earlier plans. If this message' +
+  ' continues an earlier conversation, call de_message_read on the' +
+  ' conversation the message below arrived in (limit 30) before replying.' +
+  " When replying about a task, reply in that task's original thread.\n" +
+  '\n' +
+  'Continue naturally; do not mention this reset or notice.'
+
+interface SessionScope {
+  sessionKey: string
+  agentId: string
+  storePath?: string
+}
+
+interface RotationDecision {
+  rotate: boolean
+  ctxTokens?: number
+  effectiveThresholdTokens?: number
+}
+
+function positiveInt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined
+}
+
+// Point read of one session-store entry; undefined = API absent (old
+// gateway), no entry, or read failed — always "unknown", never an error.
+function readSessionEntry(agentSession: any, scope: SessionScope, log?: any): any {
+  if (!agentSession || typeof agentSession.getSessionEntry !== 'function') return undefined
+  try {
+    return agentSession.getSessionEntry({
+      sessionKey: scope.sessionKey,
+      agentId: scope.agentId,
+      ...(scope.storePath ? { storePath: scope.storePath } : {}),
+      readConsistency: 'latest',
+    })
+  } catch (e) {
+    log?.warn?.(`[genteam] session entry read failed: ${e}`)
+    return undefined
+  }
+}
+
+function effectiveRotationThreshold(entry: any, thresholdTokens: number, gatewayCfg: any): number {
+  const contextTokens = positiveInt(entry?.contextTokens)
+  if (contextTokens === undefined) return thresholdTokens
+  const compaction = gatewayCfg?.agents?.defaults?.compaction ?? {}
+  const reserve = Math.max(
+    GENTEAM_ROTATION_RESERVE_MIN_TOKENS,
+    positiveInt(compaction.reserveTokens) ?? 0,
+    positiveInt(compaction.reserveTokensFloor) ?? 0,
+  )
+  const guard =
+    contextTokens - reserve - GENTEAM_ROTATION_SOFT_TOKENS - GENTEAM_ROTATION_HEADROOM_TOKENS
+  return Math.min(thresholdTokens, Math.max(guard, GENTEAM_ROTATION_MIN_TOKENS))
+}
+
+// Rotate when the backend armed a threshold and the persisted context estimate
+// has reached the model-window-capped rotation point.
+function decideRotation(entry: any, thresholdTokens: unknown, gatewayCfg: any): RotationDecision {
+  const threshold = positiveInt(thresholdTokens)
+  const ctxTokens = positiveInt(entry?.totalTokens)
+  // totalTokensFresh === false is OpenClaw marking its persisted total stale
+  // (e.g. right after its own compaction) — never rotate on a stale reading.
+  if (threshold === undefined || ctxTokens === undefined || entry?.totalTokensFresh === false) {
+    return { rotate: false, ctxTokens }
+  }
+  const effective = effectiveRotationThreshold(entry, threshold, gatewayCfg)
+  return { rotate: ctxTokens >= effective, ctxTokens, effectiveThresholdTokens: effective }
+}
+
+// Did the reset take? Older gateways mint a new session id; newer ones keep the
+// id ("durable reset") and zero the context estimate instead — the entry's
+// totalTokens goes 0 with totalTokensFresh true, a state no other transition
+// produces.
+function sessionResetApplied(before: any, after: any): boolean {
+  if (!after) return false
+  if (typeof after.sessionId === 'string' && after.sessionId !== before?.sessionId) return true
+  if (after.lifecycleRevision !== undefined && after.lifecycleRevision !== before?.lifecycleRevision) {
+    return true
+  }
+  return after.totalTokens === 0 && after.totalTokensFresh === true
+}
+
+// Usage rollup for turn.done / turn.error (the backend's rotation readout, same
+// shape as the local daemon's); ctx_tokens omitted when the store is unreadable.
+function collectTurnUsage(agentSession: any, active: ActiveTurn, log?: any): Record<string, unknown> {
+  const usage: Record<string, unknown> = { rotated: active.rotated === true }
+  if (active.rotated && active.rotatedFromCtxTokens !== undefined) {
+    usage.rotated_from_ctx_tokens = active.rotatedFromCtxTokens
+  }
+  if (active.sessionKey && active.sessionAgentId) {
+    const entry = readSessionEntry(
+      agentSession,
+      { sessionKey: active.sessionKey, agentId: active.sessionAgentId, storePath: active.storePath },
+      log,
+    )
+    const ctx = positiveInt(entry?.totalTokens)
+    if (ctx !== undefined) usage.ctx_tokens = ctx
+  }
+  return usage
+}
+
 async function dispatchTurnToAgent(
   state: ConnectionState,
   gatewayCtx: GatewayCtx,
@@ -1837,7 +2004,7 @@ async function dispatchTurnToAgent(
   // Completion frames MUST carry agent_id + runtime_id: the backend's
   // the backend drops any turn.done/turn.error that lacks them
   // (it re-validates the bound agent + runtime before finalizing the inbox).
-  function emitTurnDone(): void {
+  function emitTurnDone(usage?: Record<string, unknown>): void {
     if (ws.readyState !== WsWebSocket.OPEN) return
     try {
       ws.send(
@@ -1846,13 +2013,14 @@ async function dispatchTurnToAgent(
           turn_id: turn.turn_id,
           agent_id: turn.agent_id,
           runtime_id: turn.runtime_id,
+          ...(usage ? { usage } : {}),
         }),
       )
     } catch {
       /* ignore */
     }
   }
-  function emitTurnError(error: string): void {
+  function emitTurnError(error: string, usage?: Record<string, unknown>): void {
     if (ws.readyState !== WsWebSocket.OPEN) return
     try {
       ws.send(
@@ -1862,6 +2030,7 @@ async function dispatchTurnToAgent(
           agent_id: turn.agent_id,
           runtime_id: turn.runtime_id,
           error: error.slice(0, 500),
+          ...(usage ? { usage } : {}),
         }),
       )
     } catch {
@@ -1904,6 +2073,17 @@ async function dispatchTurnToAgent(
   // as a session-initialization conflict against the normalized store entry.
   const sessionKey =
     `agent:${agentId}:genteam:${state.cfg.channelId}:${replyTarget}`.toLowerCase()
+  // Session store scope for this agent — the rotation reads and the inbound
+  // meta record below share it.
+  let storePath: string | undefined
+  try {
+    storePath = channelRuntime.session.resolveStorePath(gatewayCtx.cfg?.session?.store, {
+      agentId,
+    })
+  } catch (e) {
+    log?.warn?.(`[genteam] resolveStorePath failed: ${e}`)
+  }
+  const sessionScope: SessionScope = { sessionKey, agentId, storePath }
 
   // Register the turn so the de tools can resolve the reply-to-current target
   // and a turn.abort can cancel the run.
@@ -1914,6 +2094,11 @@ async function dispatchTurnToAgent(
     parentMessage,
     abort: controller,
     sentCount: 0,
+    sessionKey,
+    sessionAgentId: agentId,
+    storePath,
+    rotated: false,
+    failurePayloadSeen: false,
   }
   state.turns.set(turn.turn_id, active)
   // If a turn.abort raced ahead of this registration, honor it now (the WS
@@ -1937,32 +2122,76 @@ async function dispatchTurnToAgent(
   // GroupSystemPrompt carries the backend-rendered per-agent system prompt; the
   // OpenClaw prompt builder appends it to the agent's system prompt (cache-
   // static slot), additive over the operator's own prompt.
-  const msgCtx: Record<string, any> = {
-    Body: turn.envelope ?? '',
-    From: replyTarget,
-    To: accountId,
-    Provider: 'genteam',
-    Surface: 'genteam',
-    OriginatingChannel: 'genteam',
-    OriginatingTo: replyTarget,
-    AccountId: accountId || 'default',
-    SessionKey: sessionKey,
-    ChatType: 'group',
-    Timestamp: Date.now(),
-    CommandAuthorized: true,
-    ExplicitDeliverRoute: true,
-  }
-  if (turn.system_prompt_text) {
-    msgCtx.GroupSystemPrompt = turn.system_prompt_text
+  function buildInboundContext(body: string): any {
+    const msgCtx: Record<string, any> = {
+      Body: body,
+      From: replyTarget,
+      To: accountId,
+      Provider: 'genteam',
+      Surface: 'genteam',
+      OriginatingChannel: 'genteam',
+      OriginatingTo: replyTarget,
+      AccountId: accountId || 'default',
+      SessionKey: sessionKey,
+      ChatType: 'group',
+      Timestamp: Date.now(),
+      CommandAuthorized: true,
+      ExplicitDeliverRoute: true,
+    }
+    if (turn.system_prompt_text) {
+      msgCtx.GroupSystemPrompt = turn.system_prompt_text
+    }
+    return channelRuntime.reply.finalizeInboundContext(msgCtx)
   }
 
-  const finalCtx = channelRuntime.reply.finalizeInboundContext(msgCtx)
+  // Context rotation (see the section comment above).
+  const entryBefore = readSessionEntry(gatewayCtx.agentSession, sessionScope, log)
+  const decision = decideRotation(entryBefore, turn.context_rotate_threshold_tokens, gatewayCtx.cfg)
+  if (decision.rotate) {
+    try {
+      await channelRuntime.reply.dispatchReplyWithBufferedBlockDispatcher({
+        ctx: buildInboundContext(GENTEAM_SESSION_RESET_COMMAND),
+        cfg: gatewayCtx.cfg,
+        replyOptions: {
+          abortSignal: controller.signal,
+          suppressDefaultToolProgressMessages: true,
+          timeoutOverrideSeconds: GENTEAM_SESSION_RESET_TIMEOUT_SECONDS,
+        },
+        dispatcherOptions: {
+          // The static acknowledgement is gateway chatter — never posted.
+          deliver: async () => {},
+          onError: (err: any) => {
+            log?.warn?.(`[genteam] session reset dispatch deliver error: ${err}`)
+          },
+        },
+      })
+    } catch (e) {
+      log?.warn?.(`[genteam] turn ${turn.turn_id} session reset dispatch failed: ${e}`)
+    }
+    const entryAfter = readSessionEntry(gatewayCtx.agentSession, sessionScope, log)
+    if (sessionResetApplied(entryBefore, entryAfter)) {
+      active.rotated = true
+      active.rotatedFromCtxTokens = decision.ctxTokens
+      log?.info?.(
+        `[S] de_openclaw_context_rotated turn=${turn.turn_id} agent=${turn.agent_id} ` +
+          `ctx_tokens=${decision.ctxTokens} threshold=${decision.effectiveThresholdTokens}`,
+      )
+    } else {
+      // Entry unchanged (e.g. the gateway's command authorization rejected the
+      // reset): the turn runs unrotated, OpenClaw's own compaction still applies.
+      log?.warn?.(
+        `[S] de_openclaw_context_reset_not_applied turn=${turn.turn_id} agent=${turn.agent_id} ` +
+          `ctx_tokens=${decision.ctxTokens} threshold=${decision.effectiveThresholdTokens}`,
+      )
+    }
+  }
+
+  const finalCtx = buildInboundContext(
+    active.rotated ? `${GENTEAM_SESSION_ROTATION_RECAP}\n\n${turn.envelope ?? ''}` : (turn.envelope ?? ''),
+  )
 
   // Record inbound session metadata for tracking (best-effort).
   try {
-    const storePath = channelRuntime.session.resolveStorePath(gatewayCtx.cfg?.session?.store, {
-      agentId,
-    })
     await channelRuntime.session.recordInboundSession({
       storePath,
       sessionKey,
@@ -2002,9 +2231,19 @@ async function dispatchTurnToAgent(
         ...(turn.deadline_ms ? { timeoutOverrideSeconds: Math.ceil(turn.deadline_ms / 1000) } : {}),
       },
       dispatcherOptions: {
-        deliver: async (_payload: any, info: any) => {
+        deliver: async (payload: any, info: any) => {
           // Native reply blocks are NOT posted — the visible reply went through
           // the de_message_send tool. Observe only (debug).
+          if (payload?.isError === true) {
+            // OpenClaw's run-failure copy names gateway commands ("/compact",
+            // "/new") a GenTeam user cannot run — logged, never posted.
+            active.failurePayloadSeen = true
+            log?.warn?.(
+              `[genteam] turn ${turn.turn_id} agent run failure payload suppressed (not posted): ` +
+                String(payload?.text ?? '').slice(0, 300),
+            )
+            return
+          }
           log?.debug?.(`[genteam] ignoring native ${info?.kind ?? 'block'} (reply rides de_message_send)`)
         },
         onError: (err: any, info: any) => {
@@ -2017,9 +2256,10 @@ async function dispatchTurnToAgent(
     // finished just as Stop arrived, or the backend ignored the signal). Treat
     // an aborted turn as aborted regardless of how dispatch settled, so Stop
     // never finalizes as a misleading turn.done.
+    const usage = collectTurnUsage(gatewayCtx.agentSession, active, log)
     if (controller.signal.aborted) {
       log?.info?.(`[genteam] turn ${turn.turn_id} aborted (dispatch resolved post-abort)`)
-      emitTurnError('aborted')
+      emitTurnError('aborted', usage)
       return
     }
     // Parity with local/sandbox: the agent's visible reply is de_message_send,
@@ -2030,15 +2270,17 @@ async function dispatchTurnToAgent(
     if (active.sentCount === 0) {
       log?.warn?.(
         `[S] de_openclaw_turn_no_reply turn=${turn.turn_id} agent=${turn.agent_id} ` +
-          `target=${replyTarget} — dispatch completed with no visible send`,
+          `target=${replyTarget} failure_payload=${active.failurePayloadSeen === true} ` +
+          `— dispatch completed with no visible send`,
       )
     }
     log?.info?.(`[genteam] turn ${turn.turn_id} dispatch completed (sends=${active.sentCount})`)
-    emitTurnDone()
+    emitTurnDone(usage)
   } catch (e) {
+    const usage = collectTurnUsage(gatewayCtx.agentSession, active, log)
     if (controller.signal.aborted) {
       log?.info?.(`[genteam] turn ${turn.turn_id} aborted`)
-      emitTurnError('aborted')
+      emitTurnError('aborted', usage)
       return
     }
     log?.error?.(`[genteam] turn ${turn.turn_id} dispatch failed: ${e}`)
@@ -2048,7 +2290,7 @@ async function dispatchTurnToAgent(
     } catch (fallbackErr) {
       log?.error?.(`[genteam] fallback error notification failed: ${fallbackErr}`)
     }
-    emitTurnError(String(e))
+    emitTurnError(String(e), usage)
   } finally {
     state.turns.delete(turn.turn_id)
   }
@@ -2211,6 +2453,7 @@ const genteamPlugin = {
         abortSignal: ctx.abortSignal,
         log: ctx.log,
         channelRuntime: ctx.channelRuntime,
+        agentSession: pluginAgentSession,
         setStatus: ctx.setStatus,
       })
     },
@@ -2218,12 +2461,17 @@ const genteamPlugin = {
   outbound,
 }
 
+// api.runtime.agent.session, captured at register time for the context
+// rotation (startAccount's gateway ctx does not carry the plugin runtime).
+let pluginAgentSession: any = null
+
 const plugin = {
   id: 'genteam',
   name: 'GenTeam',
   description: 'Connect a self-hosted OpenClaw gateway to GenTeam as an Agent runtime.',
   configSchema: { type: 'object' as const, properties: {} },
   register(api: any) {
+    pluginAgentSession = api.runtime?.agent?.session ?? null
     api.registerChannel({ plugin: genteamPlugin })
     // The de tool surface: model-callable GenTeam tools for the gateway agent.
     // Factory form — rebuilt per turn so each tool closes over the turn's
@@ -2245,6 +2493,8 @@ export {
   callAgentTool,
   sendGenteamMessage,
   dispatchTurnToAgent,
+  decideRotation,
+  GENTEAM_SESSION_ROTATION_RECAP,
   connectionsByAccount,
   resolveAccount,
   listAccountIds,

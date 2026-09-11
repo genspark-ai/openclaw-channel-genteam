@@ -60,6 +60,15 @@ channel and it runs the turn on your gateway and replies in place. Your agent ge
 GenTeam's actions — reading messages, posting replies, tasks, attachments — as built-in
 tools, no extra setup.
 
+## Long conversations
+
+GenTeam turns never wait on OpenClaw's context compaction. When a GenTeam conversation's
+session approaches the model's context window, the plugin resets that session in place
+(the same thing `/new` does — the old transcript is archived by OpenClaw's normal session
+maintenance) and the agent picks the conversation back up from its memory files and the
+GenTeam message tools. Nothing to configure; the reset point is chosen by GenTeam and
+always sits below OpenClaw's own compaction trigger.
+
 ## Which agent runs GenTeam turns
 
 By default GenTeam turns run on the gateway's **default agent** (usually `main`) —
